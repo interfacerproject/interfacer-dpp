@@ -152,6 +152,18 @@ func GetDPP(c *gin.Context) {
 }
 
 func UpdateDPP(c *gin.Context) {
+	id := c.Param("id")
+	objId, err := ulid.Parse(id)
+	if err != nil {
+		c.JSON(http.StatusBadRequest, gin.H{"error": "Invalid ID format"})
+		return
+	}
+
+	body, principal, ok := authenticateWrite(c, id, false)
+	if !ok {
+		return
+	}
+
 	dppCollection, err := getCollection()
 	if err != nil {
 		c.JSON(http.StatusInternalServerError, gin.H{"error": "Failed to connect to database"})
@@ -161,19 +173,30 @@ func UpdateDPP(c *gin.Context) {
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
 
-	id := c.Param("id")
-	objId, err := ulid.Parse(id)
-	if err != nil {
-		c.JSON(http.StatusBadRequest, gin.H{"error": "Invalid ID format"})
+	// Derive the authorization parent from the STORED object, never the body.
+	var stored model.DigitalProductPassport
+	if err := dppCollection.FindOne(ctx, bson.M{"_id": objId}).Decode(&stored); err != nil {
+		if err == mongo.ErrNoDocuments {
+			c.JSON(http.StatusNotFound, gin.H{"error": "Document not found"})
+			return
+		}
+		c.JSON(http.StatusInternalServerError, gin.H{"error": "Error retrieving document"})
+		return
+	}
+	if !authorizeWrite(c, principal, "dpp.spec.update", stored.ProductID,
+		b64.StdEncoding.EncodeToString(body)) {
 		return
 	}
 
 	var dpp model.DigitalProductPassport
-	if err := c.BindJSON(&dpp); err != nil {
+	if err := json.Unmarshal(body, &dpp); err != nil {
 		c.JSON(http.StatusBadRequest, gin.H{"error": err.Error()})
 		return
 	}
 
+	// An update must not change the authorization parent it was authorized
+	// against: pin ProductID to the stored value, never the client body.
+	dpp = keepAuthzParent(dpp, stored.ProductID)
 	dpp.UpdatedAt = time.Now()
 
 	update := bson.M{"$set": dpp}
@@ -193,6 +216,18 @@ func UpdateDPP(c *gin.Context) {
 }
 
 func DeleteDPP(c *gin.Context) {
+	id := c.Param("id")
+	objId, err := ulid.Parse(id)
+	if err != nil {
+		c.JSON(http.StatusBadRequest, gin.H{"error": "Invalid ID format"})
+		return
+	}
+
+	_, principal, ok := authenticateWrite(c, id, true)
+	if !ok {
+		return
+	}
+
 	dppCollection, err := getCollection()
 	if err != nil {
 		c.JSON(http.StatusInternalServerError, gin.H{"error": "Failed to connect to database"})
@@ -202,10 +237,17 @@ func DeleteDPP(c *gin.Context) {
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
 
-	id := c.Param("id")
-	objId, err := ulid.Parse(id)
-	if err != nil {
-		c.JSON(http.StatusBadRequest, gin.H{"error": "Invalid ID format"})
+	var stored model.DigitalProductPassport
+	if err := dppCollection.FindOne(ctx, bson.M{"_id": objId}).Decode(&stored); err != nil {
+		if err == mongo.ErrNoDocuments {
+			c.JSON(http.StatusNotFound, gin.H{"error": "Document not found to delete"})
+			return
+		}
+		c.JSON(http.StatusInternalServerError, gin.H{"error": "Error retrieving document"})
+		return
+	}
+	if !authorizeWrite(c, principal, "dpp.delete", stored.ProductID,
+		b64.StdEncoding.EncodeToString([]byte(id))) {
 		return
 	}
 
@@ -479,6 +521,18 @@ func UploadFile(c *gin.Context) {
 
 // UpdateDPPStatus handles PUT /dpp/:id/status
 func UpdateDPPStatus(c *gin.Context) {
+	id := c.Param("id")
+	objId, err := ulid.Parse(id)
+	if err != nil {
+		c.JSON(http.StatusBadRequest, gin.H{"error": "Invalid ID format"})
+		return
+	}
+
+	raw, principal, ok := authenticateWrite(c, id, false)
+	if !ok {
+		return
+	}
+
 	dppCollection, err := getCollection()
 	if err != nil {
 		c.JSON(http.StatusInternalServerError, gin.H{"error": "Failed to connect to database"})
@@ -488,17 +542,10 @@ func UpdateDPPStatus(c *gin.Context) {
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
 
-	id := c.Param("id")
-	objId, err := ulid.Parse(id)
-	if err != nil {
-		c.JSON(http.StatusBadRequest, gin.H{"error": "Invalid ID format"})
-		return
-	}
-
 	var body struct {
-		Status string `json:"status" binding:"required"`
+		Status string `json:"status"`
 	}
-	if err := c.BindJSON(&body); err != nil {
+	if err := json.Unmarshal(raw, &body); err != nil {
 		c.JSON(http.StatusBadRequest, gin.H{"error": err.Error()})
 		return
 	}
@@ -518,6 +565,10 @@ func UpdateDPPStatus(c *gin.Context) {
 			return
 		}
 		c.JSON(http.StatusInternalServerError, gin.H{"error": "Error retrieving document"})
+		return
+	}
+	if !authorizeWrite(c, principal, "dpp.status.update", current.ProductID,
+		b64.StdEncoding.EncodeToString(raw)) {
 		return
 	}
 
@@ -675,6 +726,18 @@ func AddAttachment(c *gin.Context) {
 
 // DeleteAttachment handles DELETE /dpp/:id/attachments/:attachmentId
 func DeleteAttachment(c *gin.Context) {
+	id := c.Param("id")
+	objId, err := ulid.Parse(id)
+	if err != nil {
+		c.JSON(http.StatusBadRequest, gin.H{"error": "Invalid ID format"})
+		return
+	}
+
+	_, principal, ok := authenticateWrite(c, id, true)
+	if !ok {
+		return
+	}
+
 	dppCollection, err := getCollection()
 	if err != nil {
 		c.JSON(http.StatusInternalServerError, gin.H{"error": "Failed to connect to database"})
@@ -683,13 +746,6 @@ func DeleteAttachment(c *gin.Context) {
 
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
-
-	id := c.Param("id")
-	objId, err := ulid.Parse(id)
-	if err != nil {
-		c.JSON(http.StatusBadRequest, gin.H{"error": "Invalid ID format"})
-		return
-	}
 
 	attachmentId := c.Param("attachmentId")
 	if attachmentId == "" {
@@ -706,6 +762,10 @@ func DeleteAttachment(c *gin.Context) {
 			return
 		}
 		c.JSON(http.StatusInternalServerError, gin.H{"error": "Error retrieving document"})
+		return
+	}
+	if !authorizeWrite(c, principal, "dpp.attachment.delete", dpp.ProductID,
+		b64.StdEncoding.EncodeToString([]byte(id))) {
 		return
 	}
 
